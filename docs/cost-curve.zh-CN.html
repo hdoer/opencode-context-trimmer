@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>context-trimmer · cost curve</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background:
+      linear-gradient(rgba(90,120,160,0.05) 1px, transparent 1px) 0 0 / 100% 26px,
+      linear-gradient(90deg, rgba(90,120,160,0.05) 1px, transparent 1px) 0 0 / 26px 100%,
+      radial-gradient(ellipse at 50% 30%, #16202e, #0a0f16 80%);
+    font-family: -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    color: #e7edf5;
+    padding: 28px;
+    display: flex;
+    justify-content: center;
+  }
+  .wrap { width: 1024px; max-width: 100%; }
+
+  .heading { margin-bottom: 18px; }
+  .heading h1 { font-size: 26px; font-weight: 800; letter-spacing: .3px; }
+  .heading .sub { font-size: 14px; color: #9aa6b4; margin-top: 6px; line-height: 1.5; }
+
+  .chart {
+    border: 1.5px solid #2b3a4d;
+    border-radius: 14px;
+    background: rgba(20,30,42,0.6);
+    padding: 20px 22px 14px;
+  }
+  svg { display: block; width: 100%; height: auto; }
+
+  .axis-line { stroke: #3a4a5e; stroke-width: 1.5; }
+  .grid-line { stroke: rgba(90,120,160,0.12); stroke-width: 1; }
+  .tick-label { fill: #7f8b99; font-size: 12px; font-family: inherit; }
+  .axis-title { fill: #9fb3cc; font-size: 13px; font-weight: 700; font-family: inherit; }
+
+  .limit-line { stroke: #e8a04a; stroke-width: 1.5; stroke-dasharray: 6 5; }
+  .limit-label { fill: #e8a04a; font-size: 12px; font-weight: 700; font-family: inherit; }
+
+  .line-red  { fill: none; stroke: #e8524a; stroke-width: 3; filter: drop-shadow(0 0 5px rgba(232,82,74,0.5)); }
+  .line-red-ghost { fill: none; stroke: #e8524a; stroke-width: 2.5; stroke-dasharray: 5 5; opacity: 0.5; }
+  .line-green { fill: none; stroke: #4fd486; stroke-width: 3; filter: drop-shadow(0 0 6px rgba(79,212,134,0.55)); }
+  .area-green { fill: rgba(79,212,134,0.08); stroke: none; }
+
+  .overflow-x { stroke: #e8524a; stroke-width: 3; filter: drop-shadow(0 0 5px rgba(232,82,74,0.6)); }
+  .overflow-label { fill: #e9b6b2; font-size: 12px; font-weight: 700; font-family: inherit; }
+  .band-label { fill: #8fe0ad; font-size: 12px; font-weight: 700; font-family: inherit; }
+
+  .legend { display: flex; justify-content: center; gap: 36px; margin-top: 14px; }
+  .legend-item { display: flex; align-items: center; gap: 10px; }
+  .legend-swatch { width: 34px; height: 4px; border-radius: 3px; flex-shrink: 0; }
+  .legend-swatch.red { background: #e8524a; box-shadow: 0 0 7px rgba(232,82,74,0.5); }
+  .legend-swatch.green { background: #4fd486; box-shadow: 0 0 7px rgba(79,212,134,0.5); }
+  .legend-name { font-size: 14px; font-weight: 700; }
+  .legend-name small { display: block; font-size: 11px; font-weight: 500; color: #9aa6b4; margin-top: 2px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="heading">
+    <h1>context-trimmer · 每次请求的上下文大小</h1>
+    <div class="sub">opencode 每一轮都重发整段历史，所以不裁剪时每次请求发送的 token 随对话线性上涨，直到某次请求超出模型上下文窗口、对话戛然而止。启用 context-trimmer 后，粘性窗口把每次请求的大小稳定在一个区间内——会话得以无限进行下去。</div>
+  </div>
+
+  <div class="chart">
+    <svg id="chart" viewBox="0 0 980 470" preserveAspectRatio="xMidYMid meet"></svg>
+    <div class="legend">
+      <div class="legend-item">
+        <div class="legend-swatch red"></div>
+        <div class="legend-name">不使用 context-trimmer<small>线性增长 → 撞上上下文窗口上限</small></div>
+      </div>
+      <div class="legend-item">
+        <div class="legend-swatch green"></div>
+        <div class="legend-name">使用 context-trimmer<small>粘性窗口 → 稳定区间，永不溢出</small></div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+  const svg = document.getElementById('chart');
+  const NS = 'http://www.w3.org/2000/svg';
+
+  // Plot geometry.
+  const L = 72, R = 952, T = 34, B = 404;      // plot box edges (px)
+  const XMAX = 40;                              // turns
+  const YMAX = 42;                              // "k tokens sent per request"
+  const LIMIT = 34;                            // model context window (k tokens)
+  const TRIGGER = 20, BANDLO = 10, BANDHI = 20; // trim threshold / window band
+
+  const sx = (n) => L + (n / XMAX) * (R - L);
+  const sy = (v) => B - (v / YMAX) * (B - T);
+
+  function el(tag, attrs, parent) {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    (parent || svg).appendChild(e);
+    return e;
+  }
+  function text(x, y, cls, str, extra) {
+    const t = el('text', Object.assign({ x, y, class: cls }, extra || {}));
+    t.textContent = str;
+    return t;
+  }
+
+  // --- grid + axes ---
+  for (let v = 0; v <= YMAX; v += 6) {
+    el('line', { x1: L, y1: sy(v), x2: R, y2: sy(v), class: 'grid-line' });
+  }
+  for (let n = 0; n <= XMAX; n += 5) {
+    el('line', { x1: sx(n), y1: T, x2: sx(n), y2: B, class: 'grid-line' });
+    text(sx(n), B + 20, 'tick-label', n, { 'text-anchor': 'middle' });
+  }
+  el('line', { x1: L, y1: T, x2: L, y2: B, class: 'axis-line' });
+  el('line', { x1: L, y1: B, x2: R, y2: B, class: 'axis-line' });
+  text((L + R) / 2, B + 42, 'axis-title', '对话长度（轮次）→', { 'text-anchor': 'middle' });
+  const yt = text(0, 0, 'axis-title', '每次请求发送的 token →', { 'text-anchor': 'middle' });
+  yt.setAttribute('transform', `translate(${L - 46},${(T + B) / 2}) rotate(-90)`);
+
+  // --- context-window limit line ---
+  el('line', { x1: L, y1: sy(LIMIT), x2: R, y2: sy(LIMIT), class: 'limit-line' });
+  text(L + 10, sy(LIMIT) - 8, 'limit-label', '模型上下文窗口', { 'text-anchor': 'start' });
+
+  // --- WITHOUT: linear growth y = n ---
+  const crossN = LIMIT;                         // n where the line meets the limit
+  const solid = [], ghost = [];
+  for (let n = 0; n <= XMAX; n++) {
+    (n <= crossN ? solid : ghost).push([n, n]);
+  }
+  ghost.unshift([crossN, crossN]);              // make the dashed part continuous
+  const toPath = (pts) => pts.map((p, i) => `${i ? 'L' : 'M'}${sx(p[0])},${sy(p[1])}`).join(' ');
+  el('path', { d: toPath(solid), class: 'line-red' });
+  el('path', { d: toPath(ghost), class: 'line-red-ghost' });
+
+  // overflow marker where red crosses the limit
+  const cx = sx(crossN), cy = sy(LIMIT), s = 8;
+  el('line', { x1: cx - s, y1: cy - s, x2: cx + s, y2: cy + s, class: 'overflow-x' });
+  el('line', { x1: cx - s, y1: cy + s, x2: cx + s, y2: cy - s, class: 'overflow-x' });
+  text(cx - 12, cy - 14, 'overflow-label', '请求超出上下文窗口 → 对话终止', { 'text-anchor': 'end' });
+
+  // --- WITH: linear until TRIGGER, then sawtooth band BANDLO..BANDHI ---
+  const withPts = [];
+  for (let n = 0; n <= TRIGGER; n++) withPts.push([n, n]);   // same climb until first trim
+  let n = TRIGGER, v = TRIGGER;
+  while (n < XMAX) {
+    withPts.push([n, BANDLO]);                  // trim: boundary jumps, size drops
+    const rise = BANDHI - BANDLO;               // grow one/turn back up to BANDHI
+    const next = Math.min(n + rise, XMAX);
+    withPts.push([next, BANDLO + (next - n)]);
+    n = next;
+    if (n < XMAX) { /* loop drops again */ }
+  }
+  // area under the green curve
+  const areaD = toPath(withPts) + ` L${sx(withPts[withPts.length - 1][0])},${sy(0)} L${sx(0)},${sy(0)} Z`;
+  el('path', { d: areaD, class: 'area-green' });
+  el('path', { d: toPath(withPts), class: 'line-green' });
+
+  // band annotation
+  text(sx(34), sy(BANDHI) - 12, 'band-label', '稳定区间 — 会话持续进行', { 'text-anchor': 'middle' });
+</script>
+</body>
+</html>

@@ -43,6 +43,8 @@
 
 ## 为什么
 
+![每次请求的上下文大小：不裁剪时随对话线性增长，直到某次请求超出模型上下文窗口、对话终止；启用 context-trimmer 后粘性窗口将其稳定在一个区间内](docs/assets/cost-curve.zh-CN.png)
+
 opencode 对模型**无状态**：每次请求都重发整段历史。会话越长，重复发送的 token 越多——
 几万、几十万，直到某次请求 `exceeds the model context window`，对话戛然而止。
 
