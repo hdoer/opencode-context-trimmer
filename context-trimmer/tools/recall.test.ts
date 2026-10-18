@@ -11,8 +11,8 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 
 // Build a fake message {info, parts} record.
-function msg(id: string, role: string, parts: any[]) {
-  return { info: { id, role, sessionID: parts[0]?.sessionID ?? "" }, parts }
+function msg(id: string, role: string, parts: any[], created = 0) {
+  return { info: { id, role, sessionID: parts[0]?.sessionID ?? "", time: { created } }, parts }
 }
 function textPart(sessionID: string, text: string) {
   return { id: "p_" + Math.random().toString(36).slice(2), sessionID, type: "text", text }
@@ -29,19 +29,27 @@ function toolPart(sessionID: string, tool: string, input: unknown, output: strin
 function fakeClient() {
   const sessions: Record<string, any[]> = {
     ses_main: [
-      msg("m1", "user", [textPart("ses_main", "Please refactor the AuthController login flow")]),
+      msg("m1", "user", [textPart("ses_main", "Please refactor the AuthController login flow")], 1000),
       msg("m2", "assistant", [
         toolPart("ses_main", "edit", { file: "auth.ts" }, "patched AuthController"),
         textPart("ses_main", "Done, the login flow now validates tokens"),
-      ]),
+      ], 2000),
     ],
     ses_child: [
-      msg("c1", "user", [textPart("ses_child", "subagent: analyze the payment webhook")]),
-      msg("c2", "assistant", [textPart("ses_child", "the webhook retries on 500")]),
+      msg("c1", "user", [textPart("ses_child", "subagent: analyze the payment webhook")], 1000),
+      msg("c2", "assistant", [textPart("ses_child", "the webhook retries on 500")], 2000),
     ],
     ses_other: [
-      msg("o1", "user", [textPart("ses_other", "line MySQL version is 8.4 in production")]),
-      msg("o2", "assistant", [textPart("ses_other", "noted, MySQL 8.4 supports MEMBER OF")]),
+      msg("o1", "user", [textPart("ses_other", "line MySQL version is 8.4 in production")], 1000),
+      msg("o2", "assistant", [textPart("ses_other", "noted, MySQL 8.4 supports MEMBER OF")], 2000),
+    ],
+    // Four timestamped matches (out of insertion order) to exercise: keep the
+    // most recent MAX, then present them oldest-first.
+    ses_time: [
+      msg("t2", "user", [textPart("ses_time", "ordering marker beta")], 200),
+      msg("t4", "user", [textPart("ses_time", "ordering marker delta")], 400),
+      msg("t1", "user", [textPart("ses_time", "ordering marker alpha")], 100),
+      msg("t3", "user", [textPart("ses_time", "ordering marker gamma")], 300),
     ],
   }
   const byProject: Record<string, string[]> = {
@@ -133,6 +141,17 @@ async function run() {
   {
     const out = await run({ query: "   " })
     assert(out.includes("Empty query"), "blank query rejected")
+  }
+
+  // 9) results are presented oldest-first by message time, regardless of the
+  //    order they were stored/traversed in.
+  {
+    const out = await run({ query: "ordering marker", scope: "ses_time" })
+    const order = ["alpha", "beta", "gamma", "delta"].map((w) => out.indexOf(w))
+    assert(order.every((i) => i >= 0), "all four ordering matches should appear")
+    for (let i = 1; i < order.length; i++) {
+      assert(order[i - 1] < order[i], "matches must be ordered oldest-first by time")
+    }
   }
 
   console.log("OK: context_recall tool behaves as specified")

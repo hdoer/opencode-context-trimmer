@@ -36,7 +36,7 @@ type OpencodeClient = PluginInput["client"]
 
 /** How many characters of context to show around each match. */
 const SNIPPET_RADIUS = 240
-/** Cap total matches returned so a broad query cannot flood the context. */
+/** Cap total matches returned (newest kept) so a broad query cannot flood the context. */
 const MAX_MATCHES = 40
 
 interface SearchHit {
@@ -45,6 +45,8 @@ interface SearchHit {
   role: string
   kind: string // "text" | tool name
   text: string
+  /** Message creation time (epoch ms); used only to order results. */
+  createdAt: number
 }
 
 /** Plain searchable text for a part, or "" if it carries none. */
@@ -82,18 +84,33 @@ function snippet(text: string, terms: string[]): string {
   return (start > 0 ? "…" : "") + core + (end < text.length ? "…" : "")
 }
 
-/** Search one session's full on-disk history. */
-async function searchSession(client: OpencodeClient, sessionID: string, terms: string[]): Promise<SearchHit[]> {
+/**
+ * Search one session's full on-disk history, NEWEST-FIRST, returning at most
+ * `limit` hits. Traversing messages (and parts) back-to-front means that when a
+ * session has more matches than we can keep, we retain the most recent ones and
+ * stop early — no need to collect everything and sort. The returned hits are in
+ * newest-first order; the caller re-sorts the final set chronologically.
+ */
+async function searchSession(
+  client: OpencodeClient,
+  sessionID: string,
+  terms: string[],
+  limit: number,
+): Promise<SearchHit[]> {
+  if (limit <= 0) return []
   // v1 client: the session id is a PATH param (`/session/{id}/message`). The
   // flat `{ sessionID }` form is v2-only and silently leaves `{id}` unresolved,
   // so the request hits a bad URL and returns nothing.
   const res = await client.session.messages({ path: { id: sessionID } } as any)
   const messages = (res as any)?.data ?? []
   const hits: SearchHit[] = []
-  for (const msg of messages) {
+  for (let m = messages.length - 1; m >= 0; m--) {
+    const msg = messages[m]
     const role = msg?.info?.role ?? "?"
-    for (const part of msg?.parts ?? []) {
-      const { kind, text } = partText(part)
+    const createdAt = typeof msg?.info?.time?.created === "number" ? msg.info.time.created : 0
+    const parts = msg?.parts ?? []
+    for (let p = parts.length - 1; p >= 0; p--) {
+      const { kind, text } = partText(parts[p])
       if (!text || !matches(text, terms)) continue
       hits.push({
         sessionID,
@@ -101,8 +118,9 @@ async function searchSession(client: OpencodeClient, sessionID: string, terms: s
         role,
         kind,
         text: snippet(text, terms),
+        createdAt,
       })
-      if (hits.length >= MAX_MATCHES) return hits
+      if (hits.length >= limit) return hits
     }
   }
   return hits
@@ -176,13 +194,13 @@ export function createRecallTool(client: OpencodeClient) {
       let hits: SearchHit[] = []
 
       if (targetID) {
-        hits = await searchSession(client, targetID, terms)
+        hits = await searchSession(client, targetID, terms, MAX_MATCHES)
       } else if (scope === "session") {
-        hits = await searchSession(client, context.sessionID, terms)
+        hits = await searchSession(client, context.sessionID, terms, MAX_MATCHES)
       } else {
         const ids = scope === "all" ? await listAllSessions(client) : await listProjectSessions(client)
         for (const id of ids) {
-          hits.push(...(await searchSession(client, id, terms)))
+          hits.push(...(await searchSession(client, id, terms, MAX_MATCHES - hits.length)))
           if (hits.length >= MAX_MATCHES) break
         }
       }
@@ -198,12 +216,13 @@ export function createRecallTool(client: OpencodeClient) {
         return `No results for "${args.query}".${hint}`
       }
 
-      const capped = hits.slice(0, MAX_MATCHES)
-      const body = capped
+      // Collected newest-first (and capped at MAX_MATCHES); present them oldest-
+      // first so the agent reads the trail in chronological order.
+      const ordered = hits.slice(0, MAX_MATCHES).sort((a, b) => a.createdAt - b.createdAt)
+      const body = ordered
         .map((h, i) => `#${i + 1} [${h.role}/${h.kind}] session=${h.sessionID} msg=${h.messageID}\n${h.text}`)
         .join("\n\n")
-      const more = hits.length > capped.length ? `\n\n(showing first ${capped.length}; refine the query for fewer)` : ""
-      return body + more
+      return body
     },
   })
 }
