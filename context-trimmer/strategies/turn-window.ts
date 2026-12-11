@@ -1,16 +1,17 @@
 /**
  * Strategy: sticky turn-window trimming (cache-aware).
  *
- * Conversation model (opencode): the message list is a flat sequence of `user`
- * and `assistant` messages (the system prompt is NOT here). A "turn" is one or
- * more consecutive user messages plus every assistant message that follows them
- * until the next user message. Consecutive user messages are MERGED into a
+ * Conversation model (opencode V2 `context` hook): the message list is a flat
+ * sequence of model messages with role `user`, `assistant`, `tool` (and rarely
+ * an in-conversation `system`); the system prompt itself is NOT here. A "turn"
+ * is one or more consecutive user messages plus every non-user message that
+ * follows them until the next user message. Consecutive user messages are MERGED into a
  * single turn — this absorbs mid-turn "queued" user messages (and compaction's
  * synthetic user messages) so a single interaction is not over-split.
  *
- * An assistant turn's `parts` may contain a tool loop (`tool` parts, each
- * carrying BOTH the call input and its result output) and a final textual answer
- * (`text` parts).
+ * A turn's reply may contain a tool loop (assistant `tool-call` parts, each
+ * answered by a `tool-result` part in a following `tool` message) and a final
+ * textual answer (assistant `text` parts).
  *
  * Sticky boundary (cache-aware): recomputing the window every request would
  * slide the cut boundary forward each turn and bust the upstream prompt cache.
@@ -26,10 +27,10 @@
  *     so the serialized prefix stays byte-stable and the prompt cache survives.
  *   - Re-trigger jumps the boundary forward rather than sliding it.
  *
- * Dropping `tool` parts is safe because a ToolPart is self-contained (call +
- * result in one part), so no orphaned tool_use/tool_result pairing is created.
+ * Trimming a turn to its final output drops BOTH halves of its tool loop (every
+ * `tool-call` part and every `tool` message), so no orphaned tool_use /
+ * tool_result pairing is created.
  */
-import type { Message, Part } from "@opencode-ai/sdk"
 import type { ChatMessage, Strategy, StrategyContext } from "./types"
 
 export interface TurnWindowOptions {
@@ -118,11 +119,15 @@ const DEFAULT_NOTICE = (info: NoticeInfo): string =>
     `No need to confirm any path or database location — just call context_recall.`,
   ].join("\n")
 
-/** One or more consecutive user messages and the assistant messages answering them. */
+/** One or more consecutive user messages and the non-user messages answering them. */
 interface Turn {
   users: ChatMessage[]
+  /** Assistant, tool and in-conversation system messages, in order. */
   assistants: ChatMessage[]
 }
+
+type ContentPart = ChatMessage["content"][number]
+type TextContentPart = Extract<ContentPart, { type: "text" }>
 
 /** Pinned trim state for one session. */
 interface TrimState {
@@ -133,16 +138,16 @@ interface TrimState {
 }
 
 function isUser(message: ChatMessage): boolean {
-  return message.info?.role === "user"
+  return message.role === "user"
 }
 
-function isText(part: Part): boolean {
+function isText(part: ContentPart): part is TextContentPart {
   return part.type === "text"
 }
 
 /** Stable id used to locate a turn across requests. */
 function turnId(turn: Turn): string {
-  return (turn.users[0] ?? turn.assistants[0])?.info?.id ?? ""
+  return (turn.users[0] ?? turn.assistants[0])?.id ?? ""
 }
 
 /**
@@ -173,17 +178,22 @@ function partitionTurns(messages: ChatMessage[]): Turn[] {
   return turns
 }
 
-/** Keep the user message(s) plus only the final assistant text output. */
+/**
+ * Keep the user message(s) plus only the final assistant text output. The final
+ * output is the text of the LAST assistant message; tool messages and any
+ * tool-call / reasoning parts are dropped.
+ */
 function trimToFinalOutput(turn: Turn): ChatMessage[] {
   const out: ChatMessage[] = [...turn.users]
 
-  const lastAssistant = turn.assistants[turn.assistants.length - 1]
+  const assistants = turn.assistants.filter((m) => m.role === "assistant")
+  const lastAssistant = assistants[assistants.length - 1]
   if (!lastAssistant) return out
 
-  const textParts = lastAssistant.parts.filter(isText)
+  const textParts = lastAssistant.content.filter(isText)
   if (textParts.length === 0) return out
 
-  out.push({ info: lastAssistant.info as Message, parts: textParts })
+  out.push({ ...lastAssistant, content: textParts } as ChatMessage)
   return out
 }
 
@@ -193,9 +203,9 @@ function flattenTurn(turn: Turn): ChatMessage[] {
 
 /** Concatenated text of a message's text parts. */
 function messageText(message: ChatMessage): string {
-  return message.parts
+  return message.content
     .filter(isText)
-    .map((p) => (p as unknown as { text?: string }).text ?? "")
+    .map((p) => p.text)
     .join(" ")
     .trim()
 }
@@ -265,16 +275,9 @@ function prependNotice(messages: ChatMessage[], text: string): ChatMessage[] {
   if (firstUserIndex < 0) return messages
 
   const target = messages[firstUserIndex]
-  const noticePart = {
-    id: "context-trimmer-notice",
-    type: "text",
-    text,
-  } as unknown as Part
-
-  const patched: ChatMessage = {
-    info: target.info,
-    parts: [noticePart, ...target.parts],
-  }
+  // V2 text parts carry no id, so the notice is just a leading text part.
+  const noticePart: TextContentPart = { type: "text", text }
+  const patched = { ...target, content: [noticePart, ...target.content] } as ChatMessage
 
   const out = messages.slice()
   out[firstUserIndex] = patched

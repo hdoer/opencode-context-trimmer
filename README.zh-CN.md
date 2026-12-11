@@ -33,11 +33,11 @@
 // ~/.config/opencode/opencode.json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-context-trimmer"]
+  "plugins": ["opencode-context-trimmer"]
 }
 ```
 
-重启 opencode，完成。默认开箱即用，无需配置。想微调见 [配置](#配置)。
+保存后 opencode 会自动重新加载插件，完成。需要 OpenCode V2（2.x）。默认开箱即用，无需配置。想微调见 [配置](#配置)。
 
 ---
 
@@ -74,10 +74,10 @@ context-trimmer 走另一条路——**纯消息重写**，发出前就地裁掉
 
 ![turn-window 裁剪策略示意图](docs/assets/turn-window.zh-CN.png)
 
-插件挂载 `experimental.chat.messages.transform` 钩子（重写待发送消息的时机），
-应用一个可插拔的**策略（strategy）**。内置且默认的唯一策略是 `turn-window`：
+插件挂载 V2 的 `ctx.session.hook("context", ...)` 钩子（每次 agent 请求模型前、可重写待发送消息的时机），
+应用一个可插拔的**策略（strategy）**。只影响发往上游的请求，不改动已保存的历史；压缩、标题生成等请求不经过此钩子。内置且默认的唯一策略是 `turn-window`：
 
-- 一**轮（turn）** = 一条或多条连续的用户消息，加上回应它们的助手消息。
+- 一**轮（turn）** = 一条或多条连续的用户消息，加上回应它们的助手消息和工具结果消息。
   连续的用户消息会被合并成一轮（以吸收轮次中途"排队"发出的消息）。
 - 当活跃轮数超过 `threshold` 时触发裁剪：
   - 最近 `recentFullTurns` 轮**完整保留**（用户输入 + 工具循环 + 最终回答）；
@@ -117,8 +117,8 @@ context-trimmer 走另一条路——**纯消息重写**，发出前就地裁掉
 
 #### 组装后的完整提示词
 
-裁剪触发后，插件会把「面包屑块」和「裁剪提示」用一个空行拼接，作为一个合成文本段
-（`id: context-trimmer-notice`）插到**第一条保留用户消息**的最前面（不新增额外消息）。
+裁剪触发后，插件会把「面包屑块」和「裁剪提示」用一个空行拼接，作为一个文本段
+插到**第一条保留用户消息**的最前面（不新增额外消息）。
 默认配置下、且确有更早消息被丢弃时，插入的完整文本形如：
 
 ```text
@@ -164,68 +164,71 @@ No need to confirm any path or database location — just call context_recall.
 
 ### 会话归属（子 agent 安全）
 
-`experimental.chat.messages.transform` 钩子的入参是空的，拿不到当前会话 id，所以插件
-通过 `chat.params` 把每个会话的模型信息桥接到一个按会话 id 建键的存储里。关键在于：
-transform 触发时**以消息列表里真实的 `info.sessionID` 为准**来定位上下文，而不是用"最近
-一次 `chat.params`"去猜。
-
-这一点对 **subagent（子任务）** 至关重要。子 agent 与父会话跑在同一进程里、交错执行：
-子任务运行时会把"最近会话"指针指向子会话；父会话随后接手时，若按"最近会话"去猜，就会
-拿到**子会话**的上下文，导致父会话的粘性边界在错误的 key 下查不到——裁剪静默失效、整段
-未裁剪的历史被原样上送，最终撑爆上下文窗口。改用消息真实 sessionID 定位后，父会话接手
-时总能查到自己的边界，正常裁剪。
+V2 的 `context` 钩子事件自带 `sessionID`、`agent` 和 `model`，插件直接用它给粘性边界建键。
+subagent 与父会话交错执行时，各自的边界互不干扰。
 
 ## 安装
 
+需要 **OpenCode V2**（2.x），可用 `opencode --version` 查看。
+
 ### 方式一：npm 包（推荐）
 
-在 opencode 配置文件（`~/.config/opencode/opencode.json` 或项目级 `opencode.json`）
-的 `plugin` 数组里加入包名，opencode 启动时会自动用 Bun 安装：
+用 CLI 安装，它会把包写进全局配置：
+
+```bash
+opencode plugin add opencode-context-trimmer
+```
+
+也可以自己加到 `plugins` 数组里（`~/.config/opencode/opencode.json` 或项目级 `opencode.json`）：
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-context-trimmer"]
+  "plugins": ["opencode-context-trimmer"]
 }
 ```
 
-> **一个配置文件里只能有一个 `plugin` 键。** JSON 会静默保留*最后一个*重复键，
-> 所以文件里别处若有多余的 `"plugin": []`，会覆盖这条配置，导致插件永远不加载。
+> **一个配置文件里只能有一个 `plugins` 键。** JSON 会静默保留*最后一个*重复键，
+> 所以同一文件里若还有多余的 `"plugins": []`，会覆盖这条配置，导致插件永远不加载。
 
-#### 更新 npm 包
+#### 更新
 
-opencode 会把 npm 插件缓存在 `~/.cache/opencode/packages/`，每次启动直接复用缓存，
-**不会**再去 npm 检查新版本。升级时清掉缓存并重启，下次启动会重新拉取最新版：
-
-```bash
-rm -rf ~/.cache/opencode/packages/opencode-context-trimmer*
-```
-
-然后在日志里确认版本（见下方「确认已加载」）。
-
-### 方式二：本地文件
-
-opencode 也会自动发现 `~/.config/opencode/plugin/`（或 `plugins/`）下的插件。
-把插件入口文件**及其目录**一起复制过去：
+只写包名时，首次安装的是最新版，之后就停在这个版本。手动更新：
 
 ```bash
-mkdir -p ~/.config/opencode/plugin
-cp -R context-trimmer.ts context-trimmer ~/.config/opencode/plugin/
+opencode plugin check
+opencode plugin update opencode-context-trimmer
 ```
+
+想自动更新，就写成 `opencode-context-trimmer@latest`。opencode 会在启动时和之后每 24 小时
+检查一次，安装新版本并重新加载；新版本加载失败时，继续运行旧版本。
+
+### 方式二：本地目录
+
+opencode 会加载 `~/.config/opencode/plugins/` 下的每个插件目录。V2 的本地插件必须是目录，
+所以把入口改名为 `index.ts`，连同 `context-trimmer/` 目录一起复制过去：
+
+```bash
+mkdir -p ~/.config/opencode/plugins/context-trimmer
+cp context-trimmer.ts ~/.config/opencode/plugins/context-trimmer/index.ts
+cp -R context-trimmer ~/.config/opencode/plugins/context-trimmer/
+```
+
+配置目录下的改动会自动重新加载。运行 `opencode plugin list` 应能看到 `context-trimmer`。
 
 ### 确认已加载
 
-重启 opencode，然后查看日志：
+插件把日志写在单独的文件里：
 
 ```bash
-grep "\[context-trimmer\]" ~/.local/share/opencode/log/opencode.log
+grep "\[context-trimmer\]" ~/.local/share/opencode/log/context-trimmer.log
 ```
 
 你应能看到一行 `plugin loaded version=…`——借此可确认插件已激活、且跑的是哪个版本
 （升级或重装后用它核对是否真的生效）。每当裁剪一次请求时，还会看到一行
 `trimmed before=… after=…`。
 
-`@opencode-ai/plugin` 与 `@opencode-ai/sdk` 由 opencode 运行时提供——无需手动安装。
+`@opencode/plugin` 由 opencode 运行时提供，无需手动安装。
 
 ## 配置
 
@@ -279,7 +282,7 @@ $XDG_CONFIG_HOME/opencode/context-trimmer.json
 
 ## 取回被裁剪的历史
 
-裁剪只重塑*上游请求*——opencode 仍在本地保留完整历史。插件注册了一个
+裁剪只重塑*上游请求*，opencode 仍在本地保留历史。插件注册了一个
 `context_recall` 工具，让模型可以按需取回被裁掉的内容：
 
 - `query` —— 关键词；以空格分隔的多个词按"与"匹配（大小写不敏感）。
@@ -290,6 +293,9 @@ $XDG_CONFIG_HOME/opencode/context-trimmer.json
     因此仅在你明确要求跨项目查找时才用；模型不会因为窄范围没查到就自行升级到 `all`。
   - 会话 id（形如 `ses_...`）—— 只查这一个会话，最精准的定点查法。
     非上述三个关键字的值都会被当作会话 id 处理。
+
+检索范围是每个会话**最近一次压缩（compaction）之后**的消息，这是 V2 插件 API 能读取的范围；
+更早的内容以压缩摘要的形式参与检索。
 
 `scope: all` 有个顺手的用法：有时你记得聊过某个话题，却想不起在哪个项目/会话里——
 明确让模型用 `all` 跨所有项目按关键词检索，就能把那段对话捞回来，不必翻遍历史。
@@ -307,8 +313,7 @@ $XDG_CONFIG_HOME/opencode/context-trimmer.json
 context-trimmer.ts              插件入口（钩子 + 工具注册）
 context-trimmer/
   config.ts                     全局配置加载器（mtime 缓存、fail-safe）
-  context.ts                    从 chat.params 桥接的每会话模型/provider 信息
-  logger.ts                     基于 client.app.log 的 fail-safe 日志器
+  logger.ts                     写入 context-trimmer.log 的 fail-safe 日志器
   pipeline.ts                   按顺序运行已启用策略（fail-open）
   globals.d.ts                  最小 ambient 声明（不引入 @types/node）
   strategies/
@@ -320,3 +325,7 @@ context-trimmer/
 ```
 
 测试与被测文件放在一起，命名为 `*.test.ts`，用 `bun run <file>.test.ts` 运行。
+
+## 常见问题
+
+使用 OpenCode V1、从 0.2.x 升级、加载报错等问题，见 [常见问题](docs/faq.zh-CN.md)。

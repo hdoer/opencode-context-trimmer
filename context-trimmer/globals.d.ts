@@ -14,4 +14,6 @@ declare class TextEncoder {
 declare module "node:fs" {
   export function readFileSync(path: string, encoding: string): string
   export function statSync(path: string): { mtimeMs: number }
+  export function appendFileSync(path: string, data: string): void
+  export function mkdirSync(path: string, options?: { recursive?: boolean }): string | undefined
 }

@@ -34,11 +34,12 @@ The full history stays on disk; the model fetches it back on demand.
 // ~/.config/opencode/opencode.json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-context-trimmer"]
+  "plugins": ["opencode-context-trimmer"]
 }
 ```
 
-Restart opencode — done. Works out of the box with no configuration. To tune it, see [Configuration](#configuration).
+Save the file; opencode reloads plugins automatically. Requires OpenCode V2
+(2.x). Works out of the box with no configuration. To tune it, see [Configuration](#configuration).
 
 ---
 
@@ -86,12 +87,14 @@ buys a context that feels effectively "infinite."
 
 ![turn-window trimming strategy diagram](docs/assets/turn-window.png)
 
-The plugin hooks `experimental.chat.messages.transform` (the point where
-outgoing messages can be rewritten) and applies a pluggable **strategy**. The
+The plugin registers a V2 `ctx.session.hook("context", ...)` hook (it runs right
+before every agent model request, where outgoing messages can be rewritten) and
+applies a pluggable **strategy**. Only the outgoing request changes; stored
+history is untouched, and compaction / title requests do not pass through it. The
 built-in, default, and only strategy is `turn-window`:
 
-- A **turn** = one or more consecutive user messages plus the assistant messages
-  that answer them. Consecutive user messages are merged into one turn (to absorb
+- A **turn** = one or more consecutive user messages plus the assistant and
+  tool-result messages that answer them. Consecutive user messages are merged into one turn (to absorb
   messages "queued up" mid-turn).
 - Trimming triggers when the active turn count exceeds `threshold`:
   - the most recent `recentFullTurns` turns are **kept in full** (user input +
@@ -148,8 +151,7 @@ bytes per character): it keeps `帮我修` (9 bytes); the 4th character would re
 #### The assembled notice
 
 Once trimming triggers, the plugin joins the "breadcrumb block" and the "trim
-notice" with a blank line into one synthetic text part (`id:
-context-trimmer-notice`) prepended to the **first retained user message** (no
+notice" with a blank line into one text part prepended to the **first retained user message** (no
 extra message is added). With the default config, and when earlier messages were
 actually dropped, the inserted text looks like:
 
@@ -209,68 +211,72 @@ cache miss for avoiding a hard overflow). The default `0` means auto `threshold 
 
 ### Session attribution (subagent safety)
 
-The `experimental.chat.messages.transform` hook receives empty input and can't
-see the current session id, so the plugin bridges each session's model info via
-`chat.params` into a store keyed by session id. The key point: when transform
-fires, it locates the context **by the real `info.sessionID` in the message
-list**, not by guessing from the "most recent `chat.params`".
-
-This is critical for **subagents**. A subagent runs in the same process as its
-parent session, interleaved: while the subtask runs it points the "most recent
-session" pointer at the child session; when the parent session then takes over,
-guessing by "most recent session" would hand it the **child's** context, so the
-parent's sticky boundary can't be found under the wrong key — trimming silently
-fails, the entire untrimmed history is sent as-is, and eventually it blows past
-the context window. Locating by the message's real sessionID means the parent
-always finds its own boundary on takeover and trims normally.
+The V2 `context` hook event carries `sessionID`, `agent` and `model`, and the
+plugin keys each session's sticky boundary by that id. A subagent running
+interleaved with its parent never disturbs the parent's boundary.
 
 ## Installation
 
+Requires **OpenCode V2** (2.x). Check with `opencode --version`.
+
 ### Option 1: npm package (recommended)
 
-Add the package name to the `plugin` array in your opencode config
-(`~/.config/opencode/opencode.json` or a project-level `opencode.json`); opencode
-installs it with Bun automatically at startup:
+Install with the CLI; it adds the package to your global config:
+
+```bash
+opencode plugin add opencode-context-trimmer
+```
+
+Or add it to the `plugins` array yourself (`~/.config/opencode/opencode.json`
+or a project-level `opencode.json`):
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-context-trimmer"]
+  "plugins": ["opencode-context-trimmer"]
 }
 ```
 
-> **Only one `plugin` key per config.** JSON silently keeps the *last* duplicate,
-> so a stray second `"plugin": []` elsewhere in the file will overwrite this entry
-> and the plugin never loads.
+> **Only one `plugins` key per config file.** JSON silently keeps the *last*
+> duplicate, so a stray second `"plugins": []` in the same file overwrites this
+> entry and the plugin never loads.
 
-#### Updating the npm package
+#### Updating
 
-opencode caches npm plugins under `~/.cache/opencode/packages/` and reuses the
-cached copy on every startup — it does **not** re-check npm for a newer version.
-To upgrade, clear the cache and restart so the next startup re-pulls the latest:
-
-```bash
-rm -rf ~/.cache/opencode/packages/opencode-context-trimmer*
-```
-
-Then confirm the version in the log (see *Confirm it loaded* below).
-
-### Option 2: local file
-
-opencode also auto-discovers plugins under `~/.config/opencode/plugin/` (or
-`plugins/`). Copy the plugin entry file **and its directory** over together:
+A bare package name installs the latest version the first time, then stays on
+it. To update by hand:
 
 ```bash
-mkdir -p ~/.config/opencode/plugin
-cp -R context-trimmer.ts context-trimmer ~/.config/opencode/plugin/
+opencode plugin check
+opencode plugin update opencode-context-trimmer
 ```
+
+To update automatically, write `opencode-context-trimmer@latest` instead.
+opencode then checks on startup and every 24 hours, installs a newer version,
+and reloads it. If the new version fails to load, the previous one keeps
+running.
+
+### Option 2: local directory
+
+opencode loads every plugin directory directly under
+`~/.config/opencode/plugins/`. V2 local plugins must be directories, so copy the
+entry as `index.ts`, together with the `context-trimmer/` directory:
+
+```bash
+mkdir -p ~/.config/opencode/plugins/context-trimmer
+cp context-trimmer.ts ~/.config/opencode/plugins/context-trimmer/index.ts
+cp -R context-trimmer ~/.config/opencode/plugins/context-trimmer/
+```
+
+Changes under the config directory reload automatically. Run
+`opencode plugin list` to see it listed as `context-trimmer`.
 
 ### Confirm it loaded
 
-Restart opencode, then check the log:
+The plugin writes its own log file:
 
 ```bash
-grep "\[context-trimmer\]" ~/.local/share/opencode/log/opencode.log
+grep "\[context-trimmer\]" ~/.local/share/opencode/log/context-trimmer.log
 ```
 
 You should see a `plugin loaded version=…` line — use it to confirm the plugin is
@@ -278,8 +284,7 @@ active and which version is running (after an upgrade or reinstall, check it to
 verify the new build actually took effect). Each time a request is trimmed you'll
 also see a `trimmed before=… after=…` line.
 
-`@opencode-ai/plugin` and `@opencode-ai/sdk` are provided by the opencode
-runtime — no manual install needed.
+`@opencode/plugin` is provided by the opencode runtime; no manual install needed.
 
 ## Configuration
 
@@ -355,6 +360,10 @@ fetch trimmed-away content on demand:
     the most precise lookup. Any value other than the three keywords is treated
     as a session id.
 
+Each session is searched from its **latest compaction onward**, which is what the
+V2 plugin API exposes; earlier content is searchable through the compaction
+summary.
+
 `scope: all` has a handy use: when you remember discussing a topic but can't
 recall which project/session it was in — explicitly ask the model to search
 across all projects with `all` and it can pull that conversation back without you
@@ -374,8 +383,7 @@ strategy can never break a request.
 context-trimmer.ts              Plugin entry (hooks + tool registration)
 context-trimmer/
   config.ts                     Global config loader (mtime cache, fail-safe)
-  context.ts                    Per-session model/provider info bridged from chat.params
-  logger.ts                     Fail-safe logger over client.app.log
+  logger.ts                     Fail-safe logger writing context-trimmer.log
   pipeline.ts                   Runs enabled strategies in order (fail-open)
   globals.d.ts                  Minimal ambient declarations (no @types/node)
   strategies/
@@ -388,3 +396,8 @@ context-trimmer/
 
 Tests live next to the files they cover, named `*.test.ts`, run with `bun run
 <file>.test.ts`.
+
+## FAQ
+
+Using OpenCode V1, upgrading from 0.2.x, and load errors: see the
+[FAQ](docs/faq.md).

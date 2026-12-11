@@ -1,22 +1,21 @@
 /**
- * Thin, fail-safe logger over opencode's `client.app.log`.
+ * Thin, fail-safe file logger.
  *
- * Why not console.log: opencode's log FILE (`~/.local/share/opencode/log/
- * opencode.log`) only captures the app's structured logger — a plugin's
- * console.log goes to stdout (and is swallowed under the TUI). `client.app.log`
- * writes into that same file, tagged with a `service` so it is greppable:
+ * The V2 plugin context has no structured-log API, and a plugin's console
+ * output does not reach opencode's log file. So we append our own lines to:
  *
- *   grep context-trimmer ~/.local/share/opencode/log/opencode.log
+ *   $XDG_DATA_HOME/opencode/log/context-trimmer.log
+ *   ~/.local/share/opencode/log/context-trimmer.log   (default)
  *
- * Logging must never break a request, so every call is fire-and-forget and
- * swallows both synchronous throws and async rejections.
+ * Logging must never break a request, so every call swallows its own errors.
  */
-import type { PluginInput } from "@opencode-ai/plugin"
+import { appendFileSync, mkdirSync } from "node:fs"
 
-type OpencodeClient = PluginInput["client"]
 type Level = "debug" | "info" | "warn" | "error"
 
 const SERVICE = "context-trimmer"
+const LOG_DIR = (process.env.XDG_DATA_HOME || `${process.env.HOME ?? "~"}/.local/share`) + "/opencode/log"
+export const LOG_PATH = `${LOG_DIR}/${SERVICE}.log`
 
 export interface Logger {
   debug(message: string, extra?: Record<string, unknown>): void
@@ -25,15 +24,24 @@ export interface Logger {
   error(message: string, extra?: Record<string, unknown>): void
 }
 
-export function createLogger(client: OpencodeClient): Logger {
+function format(value: unknown): string {
+  const s = typeof value === "string" ? value : JSON.stringify(value)
+  return s !== undefined && /\s/.test(s) ? JSON.stringify(s) : String(s)
+}
+
+export function createLogger(path: string = LOG_PATH): Logger {
+  let ready = false
   const send = (level: Level, message: string, extra?: Record<string, unknown>): void => {
     try {
-      // opencode's structured logger does not render the `service` field, so a
-      // `grep service=context-trimmer` finds nothing. Prefix the message itself
-      // so the logs are actually greppable:  grep "[context-trimmer]" opencode.log
-      const prefixed = `[${SERVICE}] ${message}`
-      const p = client.app.log({ body: { service: SERVICE, level, message: prefixed, extra } } as any)
-      if (p && typeof (p as any).catch === "function") (p as any).catch(() => {})
+      if (!ready) {
+        mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true })
+        ready = true
+      }
+      const fields = Object.entries(extra ?? {})
+        .filter(([, v]) => v !== undefined)
+        .map(([k, v]) => `${k}=${format(v)}`)
+      const line = [`timestamp=${new Date().toISOString()}`, `level=${level.toUpperCase()}`, `[${SERVICE}] ${message}`, ...fields]
+      appendFileSync(path, line.join(" ") + "\n")
     } catch {
       // Never let logging affect the request path.
     }

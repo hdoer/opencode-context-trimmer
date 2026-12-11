@@ -6,17 +6,23 @@
  * are pure functions of (messages, context): they must not mutate the input
  * array — return a new array (or the same reference untouched) instead.
  */
-import type { Message, Part } from "@opencode-ai/sdk"
-import type { SessionContext } from "../context"
+import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
 
-/** One entry in `output.messages` for the transform hook. */
-export interface ChatMessage {
-  info: Message
-  parts: Part[]
-}
+/**
+ * One model message as the V2 `context` session hook sees it: `{ id?, role,
+ * content }`, where role is "system" | "user" | "assistant" | "tool". A tool
+ * call lives in an assistant message (`tool-call` part) and its result in the
+ * following `tool` message (`tool-result` part).
+ */
+export type ChatMessage = SessionRequestMessage
 
 /** Read-only view of the current request the strategy is acting on. */
-export type StrategyContext = SessionContext
+export interface StrategyContext {
+  sessionID: string
+  agent?: string
+  providerID?: string
+  modelID?: string
+}
 
 export interface Strategy {
   /** Stable identifier, used for logging/ordering. */

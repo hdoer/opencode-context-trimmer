@@ -1,152 +1,155 @@
 /**
- * Tests for the context_recall tool. Uses a fake opencode client so we can
+ * Tests for the context_recall tool. Uses a fake V2 session API so we can
  * exercise search/snippet/scope logic without a running server.
  *
  * Run: bun run context-trimmer/tools/recall.test.ts
  */
-import { createRecallTool } from "./recall"
+import { recall } from "./recall"
 
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error("FAIL: " + msg)
 }
 
-// Build a fake message {info, parts} record.
-function msg(id: string, role: string, parts: any[], created = 0) {
-  return { info: { id, role, sessionID: parts[0]?.sessionID ?? "", time: { created } }, parts }
+// Stored V2 session messages (what session.context() returns).
+function userMsg(id: string, text: string, created = 0) {
+  return { id, type: "user", text, time: { created } }
 }
-function textPart(sessionID: string, text: string) {
-  return { id: "p_" + Math.random().toString(36).slice(2), sessionID, type: "text", text }
+function assistantMsg(id: string, content: any[], created = 0) {
+  return { id, type: "assistant", agent: "build", model: { id: "m", providerID: "p" }, content, time: { created } }
 }
-function toolPart(sessionID: string, tool: string, input: unknown, output: string) {
-  return { id: "p_" + Math.random().toString(36).slice(2), sessionID, type: "tool", tool, state: { status: "completed", input, output } }
+function text(t: string) {
+  return { type: "text", text: t }
+}
+function tool(name: string, input: unknown, output: string) {
+  return { type: "tool", id: "call_" + name, name, state: { status: "completed", input, content: [{ type: "text", text: output }] }, time: { created: 0 } }
 }
 
-// Fake client modelling three data tiers:
-//   - ses_main / ses_child live in the CURRENT project (worktree /proj/a).
-//     ses_child is a subagent child — reachable via scope:project, not session.
-//   - ses_other lives in ANOTHER project (worktree /proj/b) — reachable only
-//     via scope:all.
-function fakeClient() {
+// Fake session API modelling three data tiers:
+//   - ses_main / ses_child / ses_time live in project pa. ses_child is a
+//     subagent child — reachable via scope:project, not session.
+//   - ses_other lives in project pb — reachable only via scope:all.
+function fakeSession() {
   const sessions: Record<string, any[]> = {
     ses_main: [
-      msg("m1", "user", [textPart("ses_main", "Please refactor the AuthController login flow")], 1000),
-      msg("m2", "assistant", [
-        toolPart("ses_main", "edit", { file: "auth.ts" }, "patched AuthController"),
-        textPart("ses_main", "Done, the login flow now validates tokens"),
-      ], 2000),
+      userMsg("m1", "Please refactor the AuthController login flow", 1000),
+      assistantMsg("m2", [tool("edit", { file: "auth.ts" }, "patched AuthController"), text("Done, the login flow now validates tokens")], 2000),
+      { id: "m3", type: "agent-switched", agent: "plan", time: { created: 2500 } },
+      { id: "m4", type: "shell", command: "grep -r PaymentGateway src", output: { output: "src/pay.ts: class X", cursor: 0 }, time: { created: 2600 } },
     ],
     ses_child: [
-      msg("c1", "user", [textPart("ses_child", "subagent: analyze the payment webhook")], 1000),
-      msg("c2", "assistant", [textPart("ses_child", "the webhook retries on 500")], 2000),
+      userMsg("c1", "subagent: analyze the payment webhook", 1000),
+      assistantMsg("c2", [text("the webhook retries on 500")], 2000),
     ],
     ses_other: [
-      msg("o1", "user", [textPart("ses_other", "line MySQL version is 8.4 in production")], 1000),
-      msg("o2", "assistant", [textPart("ses_other", "noted, MySQL 8.4 supports MEMBER OF")], 2000),
+      userMsg("o1", "line MySQL version is 8.4 in production", 1000),
+      assistantMsg("o2", [text("noted, MySQL 8.4 supports MEMBER OF")], 2000),
     ],
     // Four timestamped matches (out of insertion order) to exercise: keep the
     // most recent MAX, then present them oldest-first.
     ses_time: [
-      msg("t2", "user", [textPart("ses_time", "ordering marker beta")], 200),
-      msg("t4", "user", [textPart("ses_time", "ordering marker delta")], 400),
-      msg("t1", "user", [textPart("ses_time", "ordering marker alpha")], 100),
-      msg("t3", "user", [textPart("ses_time", "ordering marker gamma")], 300),
+      userMsg("t2", "ordering marker beta", 200),
+      userMsg("t4", "ordering marker delta", 400),
+      userMsg("t1", "ordering marker alpha", 100),
+      userMsg("t3", "ordering marker gamma", 300),
     ],
   }
-  const byProject: Record<string, string[]> = {
-    "/proj/a": ["ses_main", "ses_child"],
-    "/proj/b": ["ses_other"],
-  }
+  const projectOf: Record<string, string> = { ses_main: "pa", ses_child: "pa", ses_time: "pa", ses_other: "pb" }
+  const all = Object.keys(sessions)
+  const calls = { list: [] as any[] }
   return {
-    project: {
-      async list() {
-        return { data: [{ id: "pa", worktree: "/proj/a" }, { id: "pb", worktree: "/proj/b" }] }
-      },
+    calls,
+    async context({ sessionID }: { sessionID: string }) {
+      if (!(sessionID in sessions)) throw new Error("not found")
+      return sessions[sessionID]
     },
-    session: {
-      // Mirror the v1 client: session id arrives as a PATH param. A test that
-      // accepted the flat `{ sessionID }` form would not catch the real bug.
-      async messages({ path }: any) {
-        return { data: sessions[path?.id] ?? [] }
-      },
-      // No directory -> current project (/proj/a). With a directory query ->
-      // that project's sessions (how scope:all walks every worktree).
-      async list(opts?: any) {
-        const dir = opts?.query?.directory
-        const ids = dir ? (byProject[dir] ?? []) : byProject["/proj/a"]
-        return { data: ids.map((id) => ({ id })) }
-      },
+    async get({ sessionID }: { sessionID: string }) {
+      return { id: sessionID, projectID: projectOf[sessionID] }
+    },
+    // Pages of 2 to exercise cursor following. The cursor encodes the filter
+    // and the offset, like the real API.
+    async list(input: any = {}) {
+      calls.list.push(input)
+      const state = input.cursor ? JSON.parse(input.cursor) : { project: input.project, offset: 0 }
+      const ids = state.project ? all.filter((id) => projectOf[id] === state.project) : all
+      const pageIds = ids.slice(state.offset, state.offset + 2)
+      const nextOffset = state.offset + 2
+      return {
+        data: pageIds.map((id) => ({ id })),
+        cursor: { next: nextOffset < ids.length ? JSON.stringify({ ...state, offset: nextOffset }) : null },
+      }
     },
   } as any
 }
 
 async function run() {
-  const client = fakeClient()
-  const t = createRecallTool(client)
-  const ctx = { sessionID: "ses_main" } as any
-  // execute() is typed to return ToolResult (string | object); our impl always
-  // returns a string. Coerce for assertions.
-  const run = async (args: any): Promise<string> => String(await t.execute(args, ctx))
+  const session = fakeSession()
+  const go = (input: any) => recall(session, input, "ses_main")
 
   // 1) session scope (default) finds text + tool parts, case-insensitive.
   {
-    const out = await run({ query: "authcontroller" })
+    const out = await go({ query: "authcontroller" })
     assert(out.includes("session=ses_main"), "should hit main session")
-    assert(/tool:edit/.test(out) || /login flow/.test(out), "should match tool or text part")
+    assert(out.includes("[assistant/tool:edit]"), "should match the tool part (input + output)")
+    assert(out.includes("[user/text]"), "should match the user message")
     assert(!out.includes("ses_child"), "session scope must not leak child session")
   }
 
   // 2) AND-match: all terms must appear (in the same part).
   {
-    const hit = await run({ query: "login flow" })
+    const hit = await go({ query: "login flow" })
     assert(hit.includes("session=ses_main"), "multi-term AND should still match one part")
-    const miss = await run({ query: "login payment" })
+    const miss = await go({ query: "login payment" })
     assert(miss.startsWith("No results"), "terms spread across parts must NOT match")
   }
 
   // 3) session scope cannot see the child (subagent) session.
   {
-    const out = await run({ query: "webhook" })
+    const out = await go({ query: "webhook" })
     assert(out.startsWith("No results"), "webhook only exists in child session")
     assert(out.includes('scope:"project"'), "miss hint should suggest scope:project")
   }
 
-  // 4) project scope reaches the subagent child session (same project).
+  // 4) project scope reaches the subagent child session (same project), and
+  //    follows list cursors.
   {
-    const out = await run({ query: "webhook", scope: "project" })
+    const out = await go({ query: "webhook", scope: "project" })
     assert(out.includes("session=ses_child"), "scope:project should find child session")
+    assert(session.calls.list.some((c: any) => c.project === "pa"), "project scope filters by the session's projectID")
   }
 
   // 5) project scope must NOT reach another project's session.
   {
-    const out = await run({ query: "mysql", scope: "project" })
+    const out = await go({ query: "mysql", scope: "project" })
     assert(out.startsWith("No results"), "scope:project must not see other projects")
   }
 
-  // 6) all scope reaches a session in another project.
+  // 6) all scope reaches a session in another project (on a later list page).
   {
-    const out = await run({ query: "mysql", scope: "all" })
+    const out = await go({ query: "mysql", scope: "all" })
     assert(out.includes("session=ses_other"), "scope:all should find other-project session")
   }
 
   // 7) scope can be a concrete session id — targets exactly that session.
   {
-    const out = await run({ query: "mysql", scope: "ses_other" })
+    const out = await go({ query: "mysql", scope: "ses_other" })
     assert(out.includes("session=ses_other"), "session-id scope should hit that session directly")
-    const miss = await run({ query: "webhook", scope: "ses_other" })
+    const miss = await go({ query: "webhook", scope: "ses_other" })
     assert(miss.startsWith("No results"), "session-id scope limits search to that one session")
     assert(miss.includes("ses_other"), "miss hint should name the targeted session")
+    const unknown = await go({ query: "x", scope: "ses_missing" })
+    assert(unknown.startsWith("No results"), "unreadable session id yields no results instead of throwing")
   }
 
   // 8) empty query is rejected.
   {
-    const out = await run({ query: "   " })
+    const out = await go({ query: "   " })
     assert(out.includes("Empty query"), "blank query rejected")
   }
 
   // 9) results are presented oldest-first by message time, regardless of the
   //    order they were stored/traversed in.
   {
-    const out = await run({ query: "ordering marker", scope: "ses_time" })
+    const out = await go({ query: "ordering marker", scope: "ses_time" })
     const order = ["alpha", "beta", "gamma", "delta"].map((w) => out.indexOf(w))
     assert(order.every((i) => i >= 0), "all four ordering matches should appear")
     for (let i = 1; i < order.length; i++) {
@@ -154,10 +157,18 @@ async function run() {
     }
   }
 
+  // 10) shell messages are searchable; control messages are skipped.
+  {
+    const out = await go({ query: "paymentgateway" })
+    assert(out.includes("[user/shell]"), "shell command/output should be searchable")
+    const none = await go({ query: "plan" })
+    assert(!none.includes("msg=m3"), "agent-switched control messages are not searched")
+  }
+
   console.log("OK: context_recall tool behaves as specified")
 }
 
 run().catch((e) => {
   console.error(e)
-  throw e
+  process.exit(1)
 })
