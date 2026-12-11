@@ -43,7 +43,7 @@ rm -rf ~/.cache/opencode/packages/opencode-context-trimmer*
 检出最后一个 V1 提交，把入口文件和同名目录一起复制到 V1 的插件目录：
 
 ```bash
-git checkout 126325b
+git checkout v0.2.3
 mkdir -p ~/.config/opencode/plugin
 cp -R context-trimmer.ts context-trimmer ~/.config/opencode/plugin/
 ```
@@ -56,7 +56,7 @@ cp -R context-trimmer.ts context-trimmer ~/.config/opencode/plugin/
 grep "\[context-trimmer\]" ~/.local/share/opencode/log/opencode.log
 ```
 
-0.2.x 的完整文档见提交 `126325b` 下的 README。
+0.2.x 的完整文档见 tag `v0.2.3` 下的 README。
 
 </details>
 

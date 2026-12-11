@@ -48,7 +48,7 @@ Check out the last V1 commit and copy the entry file together with its directory
 into V1's plugin directory:
 
 ```bash
-git checkout 126325b
+git checkout v0.2.3
 mkdir -p ~/.config/opencode/plugin
 cp -R context-trimmer.ts context-trimmer ~/.config/opencode/plugin/
 ```
@@ -62,7 +62,7 @@ file:
 grep "\[context-trimmer\]" ~/.local/share/opencode/log/opencode.log
 ```
 
-The full 0.2.x documentation is in the README at commit `126325b`.
+The full 0.2.x documentation is in the README at tag `v0.2.3`.
 
 </details>
 
